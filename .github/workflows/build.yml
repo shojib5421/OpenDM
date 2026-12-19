@@ -17,7 +17,8 @@ jobs:
         with:
           python-version: "3.12"
       - run: pip install pyinstaller
-      - run: pyinstaller --onefile --windowed --name OpenDM opendm.py
+      - run: pyinstaller --onefile --windowed --name OpenDM opendm.py- run: pip install pyinstaller "yt-dlp[default]" imageio-ffmpeg
+- run: pyinstaller --onefile --windowed --name OpenDM --collect-all yt_dlp --collect-all imageio_ffmpeg opendm.py
       - uses: actions/upload-artifact@v4
         with:
           name: OpenDM-windows
