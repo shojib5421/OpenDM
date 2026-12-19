@@ -64,6 +64,16 @@ def find_ffmpeg():
         return None
 
 
+def find_deno():
+    """YouTube needs a JavaScript engine (Deno). The .exe carries its own copy."""
+    import shutil
+    base = getattr(sys, "_MEIPASS", None)
+    for name in ("deno.exe", "deno"):
+        if base and os.path.exists(os.path.join(base, name)):
+            return os.path.join(base, name)
+    return shutil.which("deno")
+
+
 def headers_for(url, extra=None):
     u = urllib.parse.urlparse(url)
     h = {"User-Agent": UA, "Referer": f"{u.scheme}://{u.netloc}/", "Accept": "*/*"}
@@ -270,6 +280,9 @@ class Download:
             "continuedl": True, "retries": 8, "fragment_retries": 8,
             "concurrent_fragment_downloads": self.connections,
         }
+        deno = find_deno()
+        if deno:
+            opts["js_runtimes"] = {"deno": {"path": deno}}
         ffmpeg = find_ffmpeg()
         if ffmpeg:
             opts.update({"ffmpeg_location": ffmpeg, "format": "bv*+ba/b",
@@ -294,6 +307,10 @@ class Download:
             msg = str(e).replace("ERROR: ", "")
             if "Unsupported URL" in msg:
                 msg = "Not a file link and not a supported video site."
+            elif "not a bot" in msg or "Sign in" in msg:
+                msg = "YouTube asks for a sign-in (bot check). Try again later or on another network."
+            elif "403" in msg or "format is not available" in msg:
+                msg += "  -- YouTube changed something. Build a fresh OpenDM.exe to get the newest yt-dlp."
             self.error = msg[:300]
             self.status = "Error"
 
