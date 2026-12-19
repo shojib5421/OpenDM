@@ -17,6 +17,7 @@ Only download files you have the right to download.
 import argparse
 import json
 import os
+import queue
 import re
 import sys
 import threading
@@ -345,6 +346,57 @@ class Download:
         return False
 
 
+# ================= browser extension bridge =================
+PORT = 9614
+
+
+def start_server(on_url):
+    """Tiny local server (127.0.0.1 only). The browser extension sends links here.
+    Only requests coming from a browser *extension* are accepted, so websites cannot use it."""
+    import http.server
+
+    class H(http.server.BaseHTTPRequestHandler):
+        def log_message(self, *a):
+            pass
+
+        def _send(self, code, body=b"ok"):
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_GET(self):
+            self._send(200, b"OpenDM is running")
+
+        def do_OPTIONS(self):
+            self._send(200, b"")
+
+        def do_POST(self):
+            origin = self.headers.get("Origin", "")
+            host = self.headers.get("Host", "")
+            if not origin.startswith(("chrome-extension://", "moz-extension://")) \
+                    or host not in (f"127.0.0.1:{PORT}", f"localhost:{PORT}"):
+                return self._send(403, b"forbidden")
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+                if n > 8192:
+                    raise ValueError
+                link = str(json.loads(self.rfile.read(n)).get("url", "")).strip()
+                if not re.match(r"https?://\S+$", link):
+                    raise ValueError
+            except Exception:
+                return self._send(400, b"bad request")
+            on_url(link)
+            self._send(200)
+
+    try:
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", PORT), H)
+    except OSError:  # port busy (OpenDM already open elsewhere)
+        return None
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
 # ======================= CLI =======================
 def cli(url, folder, n):
     d = Download(url, folder, n)
@@ -377,6 +429,9 @@ def gui():
     url = tk.StringVar()
     folder = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
     conns = tk.IntVar(value=8)
+    incoming = queue.Queue()
+    start_server(incoming.put)
+    auto = tk.BooleanVar(value=False)
 
     top = ttk.Frame(root, padding=8)
     top.pack(fill="x")
@@ -390,6 +445,7 @@ def gui():
         filedialog.askdirectory() or folder.get())).grid(row=1, column=2)
     ttk.Label(top, text="Connections").grid(row=2, column=0, sticky="w")
     ttk.Spinbox(top, from_=1, to=32, textvariable=conns, width=5).grid(row=2, column=1, sticky="w", padx=6)
+    ttk.Checkbutton(top, text="Auto-add copied links", variable=auto).grid(row=2, column=2)
 
     cols = ("size", "progress", "speed", "status")
     tree = ttk.Treeview(root, columns=cols, show="tree headings", height=10)
@@ -402,8 +458,9 @@ def gui():
 
     items, last = {}, {}
 
-    def add():
-        u = url.get().strip()
+    def add(u=None):
+        typed = u is None
+        u = (url.get() if typed else u).strip()
         if not u:
             return
         d = Download(u, folder.get(), conns.get())
@@ -411,7 +468,8 @@ def gui():
         items[iid] = d
         last[iid] = (0, time.time())
         d.start()
-        url.set("")
+        if typed:
+            url.set("")
 
     def selected():
         return [items[i] for i in tree.selection() if i in items]
@@ -440,6 +498,11 @@ def gui():
     ttk.Button(bar, text="Open folder", command=open_folder).pack(side="left", padx=6)
 
     def refresh():
+        try:
+            while True:                      # links sent by the browser extension
+                add(incoming.get_nowait())
+        except queue.Empty:
+            pass
         for iid, d in items.items():
             prev, t = last[iid]
             now = time.time()
@@ -458,6 +521,20 @@ def gui():
                                 f"{d.error or d.note or ''}\n\nLink: {d.url}")
     tree.bind("<Double-1>", details)
 
+    seen = {"clip": ""}
+
+    def watch_clip():
+        try:
+            c = root.clipboard_get().strip()
+        except Exception:
+            c = ""
+        if c != seen["clip"]:
+            seen["clip"] = c
+            if auto.get() and re.match(r"https?://\S+$", c):
+                add(c)
+        root.after(1000, watch_clip)
+
+    watch_clip()
     refresh()
     root.mainloop()
 
