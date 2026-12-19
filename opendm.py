@@ -131,6 +131,8 @@ class Download:
         self.error = ""
         self.note = ""
         self.mode = "file"      # "file" or "video"
+        self.chooser = None     # GUI asks quality/format through this
+        self.choice = None
         self._vparts = {}
         self.stop = threading.Event()
         self._thread = None
@@ -241,6 +243,17 @@ class Download:
             self.error = str(e)
             self.status = "Error"
 
+    def _peek(self, yt_dlp, base):
+        """Look at the video first (title + available heights) without downloading."""
+        try:
+            with yt_dlp.YoutubeDL(dict(base, skip_download=True)) as y:
+                info = y.extract_info(self.url, download=False, process=False) or {}
+            hs = sorted({int(f["height"]) for f in info.get("formats") or []
+                         if f.get("height") and f.get("vcodec") != "none"}, reverse=True)
+            return {"title": info.get("title"), "heights": hs, "duration": info.get("duration")}
+        except Exception:
+            return {"title": None, "heights": [], "duration": None}
+
     def _run_video(self):
         """Web-page links (YouTube, Facebook, ...) are handled by yt-dlp."""
         try:
@@ -274,21 +287,48 @@ class Download:
             owner.size = sum(v[1] for v in owner._vparts.values()) or None
 
         os.makedirs(self.folder, exist_ok=True)
-        opts = {
-            "outtmpl": os.path.join(self.folder, "%(title).120B [%(id)s].%(ext)s"),
-            "progress_hooks": [hook], "logger": Quiet(), "noplaylist": True,
-            "continuedl": True, "retries": 8, "fragment_retries": 8,
-            "concurrent_fragment_downloads": self.connections,
-        }
+        base = {"logger": Quiet(), "noplaylist": True}
         deno = find_deno()
         if deno:
-            opts["js_runtimes"] = {"deno": {"path": deno}}
+            base["js_runtimes"] = {"deno": {"path": deno}}
         ffmpeg = find_ffmpeg()
+
+        # ask the person: quality / format (only when a window is there to ask)
+        if self.chooser and self.choice is None:
+            self.note = "Checking video..."
+            info = self._peek(yt_dlp, base)
+            if info.get("title"):
+                self.name = info["title"]
+            self.choice = self.chooser(self, info)
+            self.note = ""
+            if self.choice is None:
+                self.status = "Cancelled"
+                return
+        choice = self.choice or {}
+
+        opts = dict(base)
+        opts.update({
+            "outtmpl": os.path.join(self.folder, "%(title).120B [%(id)s].%(ext)s"),
+            "progress_hooks": [hook], "continuedl": True, "retries": 8,
+            "fragment_retries": 8, "concurrent_fragment_downloads": self.connections,
+        })
         if ffmpeg:
-            opts.update({"ffmpeg_location": ffmpeg, "format": "bv*+ba/b",
-                         "merge_output_format": "mp4"})
-        else:  # no ffmpeg: pick a single ready-made file
-            opts["format"] = "b[ext=mp4]/b"
+            opts["ffmpeg_location"] = ffmpeg
+        if choice.get("kind") == "audio":
+            opts["format"] = "ba/b"
+            if ffmpeg:
+                opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
+                                           "preferredcodec": "mp3", "preferredquality": "192"}]
+        else:
+            h = choice.get("height")
+            cap = f"[height<=?{h}]" if h else ""
+            if ffmpeg:
+                opts["format"] = f"bv*{cap}+ba/b{cap}"
+                opts["merge_output_format"] = choice.get("container", "mp4")
+                if opts["merge_output_format"] == "mp4":   # prefer players-friendly codecs
+                    opts["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
+            else:  # no ffmpeg: pick a single ready-made file
+                opts["format"] = f"b{cap}[ext=mp4]/b{cap}/b"
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(self.url, download=True)
@@ -360,6 +400,64 @@ class Download:
                     return True
                 f.write(data)
                 self._single_done += len(data)
+        return False
+
+
+# ================= tray icon + start with Windows =================
+def setup_tray(cmdq):
+    """Little icon near the clock so OpenDM can keep running after the window is closed."""
+    try:
+        import pystray
+        from PIL import Image, ImageDraw
+        img = Image.new("RGBA", (64, 64), (0, 0, 0, 0))
+        d = ImageDraw.Draw(img)
+        d.ellipse([0, 0, 63, 63], fill=(30, 136, 229, 255))
+        d.rectangle([27, 14, 37, 36], fill="white")
+        d.polygon([(18, 32), (46, 32), (32, 49)], fill="white")
+        d.rectangle([16, 52, 48, 56], fill="white")
+        menu = pystray.Menu(
+            pystray.MenuItem("Open OpenDM", lambda: cmdq.put("show"), default=True),
+            pystray.MenuItem("Quit", lambda: cmdq.put("quit")))
+        icon = pystray.Icon("OpenDM", img, "OpenDM", menu)
+        threading.Thread(target=icon.run, daemon=True).start()
+        return icon
+    except Exception:
+        return None
+
+
+RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
+
+
+def is_autostart():
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY) as k:
+            winreg.QueryValueEx(k, "OpenDM")
+        return True
+    except Exception:
+        return False
+
+
+def set_autostart(on):
+    """Windows only. Returns True when it worked."""
+    if not sys.platform.startswith("win"):
+        return False
+    try:
+        import winreg
+        cmd = f'"{sys.executable}" --minimized' if getattr(sys, "frozen", False) \
+            else f'"{sys.executable}" "{os.path.abspath(__file__)}" --minimized'
+        with winreg.OpenKey(winreg.HKEY_CURRENT_USER, RUN_KEY, 0, winreg.KEY_SET_VALUE) as k:
+            if on:
+                winreg.SetValueEx(k, "OpenDM", 0, winreg.REG_SZ, cmd)
+            else:
+                try:
+                    winreg.DeleteValue(k, "OpenDM")
+                except FileNotFoundError:
+                    pass
+        return True
+    except Exception:
         return False
 
 
@@ -436,7 +534,7 @@ def cli(url, folder, n):
 
 
 # ======================= GUI =======================
-def gui():
+def gui(start_hidden=False):
     import tkinter as tk
     from tkinter import ttk, filedialog
 
@@ -449,6 +547,10 @@ def gui():
     incoming = queue.Queue()
     start_server(incoming.put)
     auto = tk.BooleanVar(value=False)
+    askq = tk.BooleanVar(value=True)
+    startup = tk.BooleanVar(value=is_autostart())
+    cmdq, ask_q = queue.Queue(), queue.Queue()
+    tray = setup_tray(cmdq)
 
     top = ttk.Frame(root, padding=8)
     top.pack(fill="x")
@@ -463,6 +565,12 @@ def gui():
     ttk.Label(top, text="Connections").grid(row=2, column=0, sticky="w")
     ttk.Spinbox(top, from_=1, to=32, textvariable=conns, width=5).grid(row=2, column=1, sticky="w", padx=6)
     ttk.Checkbutton(top, text="Auto-add copied links", variable=auto).grid(row=2, column=2)
+    opt = ttk.Frame(top)
+    opt.grid(row=3, column=1, sticky="w", pady=2)
+    ttk.Checkbutton(opt, text="Ask quality/format for video links", variable=askq).pack(side="left")
+    ttk.Checkbutton(opt, text="Start with Windows", variable=startup,
+                    command=lambda: startup.set(set_autostart(startup.get()) and startup.get())
+                    ).pack(side="left", padx=12)
 
     cols = ("size", "progress", "speed", "status")
     tree = ttk.Treeview(root, columns=cols, show="tree headings", height=10)
@@ -484,6 +592,8 @@ def gui():
         iid = tree.insert("", "end", text=u, values=("?", "0%", "", "Queued"))
         items[iid] = d
         last[iid] = (0, time.time())
+        if askq.get():
+            d.chooser = chooser
         d.start()
         if typed:
             url.set("")
@@ -520,6 +630,19 @@ def gui():
                 add(incoming.get_nowait())
         except queue.Empty:
             pass
+        try:
+            while True:                      # clicks on the tray icon
+                cmd = cmdq.get_nowait()
+                if cmd == "show":
+                    show_window()
+                elif cmd == "quit":
+                    quit_app()
+                    return
+        except queue.Empty:
+            pass
+        for iid in [i for i, d in items.items() if d.status == "Cancelled"]:
+            items.pop(iid)
+            tree.delete(iid)
         for iid, d in items.items():
             prev, t = last[iid]
             now = time.time()
@@ -538,6 +661,100 @@ def gui():
                                 f"{d.error or d.note or ''}\n\nLink: {d.url}")
     tree.bind("<Double-1>", details)
 
+    def show_window():
+        root.deiconify()
+        root.lift()
+        root.focus_force()
+
+    def quit_app():
+        for d in items.values():
+            d.pause()
+        time.sleep(0.6)                      # let running parts save their place
+        if tray:
+            try:
+                tray.stop()
+            except Exception:
+                pass
+        root.destroy()
+
+    told = {"x": False}
+
+    def on_close():
+        if tray:                             # keep working in the background
+            root.withdraw()
+            if not told["x"]:
+                told["x"] = True
+                try:
+                    tray.notify("OpenDM keeps running here. Right-click this icon to quit.", "OpenDM")
+                except Exception:
+                    pass
+        else:
+            quit_app()
+
+    def chooser(d, info):                    # called from a download thread
+        box, ev = {}, threading.Event()
+        ask_q.put((d, info, box, ev))
+        ev.wait()
+        return box.get("choice")
+
+    def show_dialog(d, info, box, ev):
+        show_window()
+        dlg = tk.Toplevel(root)
+        dlg.title("OpenDM - choose quality")
+        dlg.transient(root)
+        dlg.attributes("-topmost", True)
+        dlg.resizable(False, False)
+        ttk.Label(dlg, text=(info.get("title") or d.url)[:90], wraplength=380,
+                  font=("", 10, "bold")).grid(row=0, column=0, columnspan=2, padx=14, pady=(14, 4), sticky="w")
+        if info.get("duration"):
+            m, sec = divmod(int(info["duration"]), 60)
+            ttk.Label(dlg, text=f"Length: {m}:{sec:02d}").grid(row=1, column=0, columnspan=2, padx=14, sticky="w")
+        kind = tk.StringVar(value="video")
+        ttk.Radiobutton(dlg, text="Video", variable=kind, value="video").grid(row=2, column=0, padx=14, pady=(10, 0), sticky="w")
+        ttk.Radiobutton(dlg, text="Audio only (MP3)", variable=kind, value="audio").grid(row=2, column=1, pady=(10, 0), sticky="w")
+        ttk.Label(dlg, text="Quality").grid(row=3, column=0, padx=14, pady=6, sticky="w")
+        quality = ttk.Combobox(dlg, values=["Best available"] + [f"{h}p" for h in info.get("heights") or []],
+                               state="readonly", width=18)
+        quality.current(0)
+        quality.grid(row=3, column=1, sticky="w")
+        ttk.Label(dlg, text="Format").grid(row=4, column=0, padx=14, sticky="w")
+        cont = ttk.Combobox(dlg, values=["mp4", "mkv"], state="readonly", width=18)
+        cont.current(0)
+        cont.grid(row=4, column=1, sticky="w")
+        btns = ttk.Frame(dlg)
+        btns.grid(row=5, column=0, columnspan=2, pady=14)
+
+        def finish(ok):
+            if ok:
+                sel = quality.get()
+                box["choice"] = {"kind": kind.get(), "container": cont.get(),
+                                 "height": int(sel[:-1]) if sel.endswith("p") else None}
+            ev.set()
+            dlg.destroy()
+
+        ttk.Button(btns, text="Download", command=lambda: finish(True)).pack(side="left", padx=6)
+        ttk.Button(btns, text="Cancel", command=lambda: finish(False)).pack(side="left", padx=6)
+        dlg.protocol("WM_DELETE_WINDOW", lambda: finish(False))
+        dlg.bind("<Return>", lambda e: finish(True))
+        try:
+            dlg.wait_visibility()
+            dlg.grab_set()
+        except tk.TclError:
+            pass
+        dlg.wait_window()
+
+    def poll_ask():
+        try:
+            d, info, box, ev = ask_q.get_nowait()
+        except queue.Empty:
+            root.after(500, poll_ask)
+            return
+        try:
+            show_dialog(d, info, box, ev)
+        finally:
+            ev.set()
+            root.after(300, poll_ask)
+
     seen = {"clip": ""}
 
     def watch_clip():
@@ -551,7 +768,11 @@ def gui():
                 add(c)
         root.after(1000, watch_clip)
 
+    root.protocol("WM_DELETE_WINDOW", on_close)
+    if start_hidden:
+        root.withdraw() if tray else root.iconify()
     watch_clip()
+    poll_ask()
     refresh()
     root.mainloop()
 
@@ -561,8 +782,9 @@ if __name__ == "__main__":
     ap.add_argument("url", nargs="?")
     ap.add_argument("-o", "--output", default=os.path.join(os.path.expanduser("~"), "Downloads"))
     ap.add_argument("-n", "--connections", type=int, default=8)
+    ap.add_argument("--minimized", action="store_true", help="start hidden in the tray")
     a = ap.parse_args()
     if a.url:
         cli(a.url, a.output, a.connections)
     else:
-        gui()
+        gui(a.minimized)
