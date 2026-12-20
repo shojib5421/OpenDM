@@ -36,6 +36,20 @@ UA = "Mozilla/5.0 (compatible; OpenDM/0.1)"
 CHUNK = 64 * 1024
 
 
+class SafeRedirect(urllib.request.HTTPRedirectHandler):
+    """Never send the browser's cookies to a different site after a redirect."""
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new is not None and urllib.parse.urlparse(newurl).netloc != urllib.parse.urlparse(req.full_url).netloc:
+            for h in ("Cookie", "Authorization"):
+                new.headers.pop(h, None)
+                new.unredirected_hdrs.pop(h, None)
+        return new
+
+
+OPENER = urllib.request.build_opener(SafeRedirect)
+
+
 def human(n):
     if n is None:
         return "?"
@@ -81,14 +95,14 @@ def headers_for(url, extra=None):
     return h
 
 
-def probe(url):
+def probe(url, extra=None):
     """Return (final_url, size or None, supports_ranges, filename, content_type)."""
     try:
-        r = urllib.request.urlopen(urllib.request.Request(
-            url, headers=headers_for(url, {"Range": "bytes=0-0"})), timeout=20)
+        r = OPENER.open(urllib.request.Request(
+            url, headers=headers_for(url, dict(extra or {}, Range="bytes=0-0"))), timeout=20)
     except urllib.error.HTTPError:
         # some servers reject Range; try a plain request (no resume then)
-        r = urllib.request.urlopen(urllib.request.Request(url, headers=headers_for(url)), timeout=20)
+        r = OPENER.open(urllib.request.Request(url, headers=headers_for(url, extra)), timeout=20)
     with r:
         final = r.geturl()
         cr = r.headers.get("Content-Range")
@@ -119,8 +133,13 @@ def unique_path(folder, name):
 
 
 class Download:
-    def __init__(self, url, folder, connections=8):
+    def __init__(self, url, folder, connections=8, cookie=None, referer=None):
         self.url = url.strip()
+        self.extra = {}          # browser cookie / referer for protected downloads
+        if cookie:
+            self.extra["Cookie"] = re.sub(r"[\r\n]", "", cookie)
+        if referer:
+            self.extra["Referer"] = re.sub(r"[\r\n]", "", referer)
         self.folder = folder
         self.connections = max(1, min(32, int(connections)))
         self.name = self.url
@@ -179,7 +198,9 @@ class Download:
         if self.path:
             return
         os.makedirs(self.folder, exist_ok=True)
-        final, size, ranges, name, ctype = probe(self.url)
+        final, size, ranges, name, ctype = probe(self.url, self.extra)
+        if urllib.parse.urlparse(final).netloc != urllib.parse.urlparse(self.url).netloc:
+            self.extra.pop("Cookie", None)   # other site now: do not share cookies
         if ctype.startswith("text/html") and not os.path.splitext(name)[1] in (".html", ".htm"):
             raise NotDirect()
         self.url, self.size, self.ranges, self.name = final, size, ranges, name
@@ -244,15 +265,43 @@ class Download:
             self.status = "Error"
 
     def _peek(self, yt_dlp, base):
-        """Look at the video first (title + available heights) without downloading."""
+        """Look at the video first: its title and the qualities it really has."""
+        fallback = [(f"{h}p", {"mode": "best", "height": h}) for h in (1080, 720, 480, 360, 240)]
         try:
-            with yt_dlp.YoutubeDL(dict(base, skip_download=True)) as y:
-                info = y.extract_info(self.url, download=False, process=False) or {}
-            hs = sorted({int(f["height"]) for f in info.get("formats") or []
-                         if f.get("height") and f.get("vcodec") != "none"}, reverse=True)
-            return {"title": info.get("title"), "heights": hs, "duration": info.get("duration")}
+            info = {}
+            for process in (False, True):
+                try:
+                    with yt_dlp.YoutubeDL(dict(base, skip_download=True)) as y:
+                        info = y.extract_info(self.url, download=False, process=process) or {}
+                except Exception:
+                    info = {}
+                if any(f.get("vcodec") != "none" for f in info.get("formats") or []):
+                    break
+            best = {}
+            for f in info.get("formats") or []:
+                if f.get("vcodec") == "none" or f.get("ext") == "mhtml" or f.get("format_note") == "storyboard":
+                    continue
+                h = f.get("height")
+                if not h and not f.get("format_id"):
+                    continue                      # nothing we could select later
+                key = ("h", int(h)) if h else ("id", str(f.get("format_id")))
+                score = f.get("tbr") or f.get("filesize") or 0
+                if key not in best or score > best[key][0]:
+                    best[key] = (score, f)
+            known = sorted((k for k in best if k[0] == "h"), key=lambda k: -k[1])
+            other = sorted((k for k in best if k[0] == "id"), key=lambda k: -(best[k][0] or 0))
+            options = []
+            for k in known + other:
+                f = best[k][1]
+                size = f.get("filesize") or f.get("filesize_approx")
+                name = f"{k[1]}p" if k[0] == "h" else str(f.get("format_note") or f.get("format_id"))
+                label = name + (f"  (~{human(size)})" if size else "")
+                options.append((label, {"mode": "id", "fid": k[1]} if k[0] == "id"
+                                else {"mode": "best", "height": k[1]}))
+            title = info.get("title") or info.get("webpage_url_basename") or info.get("id")
+            return {"title": title, "duration": info.get("duration"), "options": options or fallback}
         except Exception:
-            return {"title": None, "heights": [], "duration": None}
+            return {"title": None, "duration": None, "options": fallback}
 
     def _run_video(self):
         """Web-page links (YouTube, Facebook, ...) are handled by yt-dlp."""
@@ -314,21 +363,26 @@ class Download:
         })
         if ffmpeg:
             opts["ffmpeg_location"] = ffmpeg
+        mode = choice.get("mode", "best")
         if choice.get("kind") == "audio":
             opts["format"] = "ba/b"
             if ffmpeg:
                 opts["postprocessors"] = [{"key": "FFmpegExtractAudio",
                                            "preferredcodec": "mp3", "preferredquality": "192"}]
         else:
-            h = choice.get("height")
-            cap = f"[height<=?{h}]" if h else ""
+            if mode == "lowest":
+                opts["format"] = "wv*+wa/w" if ffmpeg else "w[ext=mp4]/w"
+            elif mode == "id":
+                fid = choice["fid"]
+                opts["format"] = f"{fid}[acodec!=none]/{fid}+ba/{fid}" if ffmpeg else f"{fid}/b"
+            else:
+                h = choice.get("height")
+                cap = f"[height<=?{h}]" if h else ""
+                opts["format"] = f"bv*{cap}+ba/b{cap}" if ffmpeg else f"b{cap}[ext=mp4]/b{cap}/b"
             if ffmpeg:
-                opts["format"] = f"bv*{cap}+ba/b{cap}"
                 opts["merge_output_format"] = choice.get("container", "mp4")
-                if opts["merge_output_format"] == "mp4":   # prefer players-friendly codecs
+                if opts["merge_output_format"] == "mp4" and mode != "id":
                     opts["format_sort"] = ["res", "vcodec:h264", "acodec:m4a"]
-            else:  # no ffmpeg: pick a single ready-made file
-                opts["format"] = f"b{cap}[ext=mp4]/b{cap}/b"
         try:
             with yt_dlp.YoutubeDL(opts) as ydl:
                 info = ydl.extract_info(self.url, download=True)
@@ -359,8 +413,8 @@ class Download:
         while not self.stop.is_set() and p["pos"] <= p["end"] and retries <= 8:
             try:
                 req = urllib.request.Request(self.url, headers=headers_for(
-                    self.url, {"Range": f"bytes={p['pos']}-{p['end']}"}))
-                with urllib.request.urlopen(req, timeout=20) as r, open(part, "r+b") as f:
+                    self.url, dict(self.extra, Range=f"bytes={p['pos']}-{p['end']}")))
+                with OPENER.open(req, timeout=20) as r, open(part, "r+b") as f:
                     if r.status != 206:
                         raise IOError("Server stopped supporting resume")
                     f.seek(p["pos"])
@@ -392,8 +446,8 @@ class Download:
     def _single(self, part):
         """Fallback for servers without Range support (no resume possible)."""
         self._single_done = 0
-        req = urllib.request.Request(self.url, headers=headers_for(self.url))
-        with urllib.request.urlopen(req, timeout=30) as r, open(part, "wb") as f:
+        req = urllib.request.Request(self.url, headers=headers_for(self.url, self.extra))
+        with OPENER.open(req, timeout=30) as r, open(part, "wb") as f:
             while not self.stop.is_set():
                 data = r.read(CHUNK)
                 if not data:
@@ -494,14 +548,17 @@ def start_server(on_url):
                 return self._send(403, b"forbidden")
             try:
                 n = int(self.headers.get("Content-Length") or 0)
-                if n > 8192:
+                if n > 65536:
                     raise ValueError
-                link = str(json.loads(self.rfile.read(n)).get("url", "")).strip()
+                data = json.loads(self.rfile.read(n))
+                link = str(data.get("url", "")).strip()
                 if not re.match(r"https?://\S+$", link):
                     raise ValueError
+                job = {"url": link, "cookie": str(data.get("cookie") or "")[:16000],
+                       "referer": str(data.get("referer") or "")[:2000]}
             except Exception:
                 return self._send(400, b"bad request")
-            on_url(link)
+            on_url(job)
             self._send(200)
 
     try:
@@ -585,10 +642,11 @@ def gui(start_hidden=False):
 
     def add(u=None):
         typed = u is None
-        u = (url.get() if typed else u).strip()
+        extra = u if isinstance(u, dict) else {}
+        u = (url.get() if typed else (extra.get("url") if extra else u)).strip()
         if not u:
             return
-        d = Download(u, folder.get(), conns.get())
+        d = Download(u, folder.get(), conns.get(), extra.get("cookie"), extra.get("referer"))
         iid = tree.insert("", "end", text=u, values=("?", "0%", "", "Queued"))
         items[iid] = d
         last[iid] = (0, time.time())
@@ -713,12 +771,13 @@ def gui(start_hidden=False):
         ttk.Radiobutton(dlg, text="Video", variable=kind, value="video").grid(row=2, column=0, padx=14, pady=(10, 0), sticky="w")
         ttk.Radiobutton(dlg, text="Audio only (MP3)", variable=kind, value="audio").grid(row=2, column=1, pady=(10, 0), sticky="w")
         ttk.Label(dlg, text="Quality").grid(row=3, column=0, padx=14, pady=6, sticky="w")
-        quality = ttk.Combobox(dlg, values=["Best available"] + [f"{h}p" for h in info.get("heights") or []],
-                               state="readonly", width=18)
+        opts_list = info.get("options") or []
+        quality = ttk.Combobox(dlg, values=["Best available"] + [o[0] for o in opts_list]
+                               + ["Lowest (smallest file)"], state="readonly", width=34)
         quality.current(0)
         quality.grid(row=3, column=1, sticky="w")
         ttk.Label(dlg, text="Format").grid(row=4, column=0, padx=14, sticky="w")
-        cont = ttk.Combobox(dlg, values=["mp4", "mkv"], state="readonly", width=18)
+        cont = ttk.Combobox(dlg, values=["mp4", "mkv"], state="readonly", width=34)
         cont.current(0)
         cont.grid(row=4, column=1, sticky="w")
         btns = ttk.Frame(dlg)
@@ -726,9 +785,13 @@ def gui(start_hidden=False):
 
         def finish(ok):
             if ok:
-                sel = quality.get()
-                box["choice"] = {"kind": kind.get(), "container": cont.get(),
-                                 "height": int(sel[:-1]) if sel.endswith("p") else None}
+                i = quality.current()
+                ch = {"kind": kind.get(), "container": cont.get(), "mode": "best"}
+                if i == len(opts_list) + 1:
+                    ch["mode"] = "lowest"
+                elif i > 0:
+                    ch.update(opts_list[i - 1][1])
+                box["choice"] = ch
             ev.set()
             dlg.destroy()
 
