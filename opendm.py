@@ -32,7 +32,8 @@ if sys.stdout is None:
 if sys.stderr is None:
     sys.stderr = open(os.devnull, "w")
 
-UA = "Mozilla/5.0 (compatible; OpenDM/0.1)"
+VERSION = "0.4"
+UA = f"Mozilla/5.0 (compatible; OpenDM/{VERSION})"
 CHUNK = 64 * 1024
 
 
@@ -471,7 +472,7 @@ class Download:
                 msg = "Not a file link and not a supported video site."
             elif "not a bot" in msg or "Sign in" in msg:
                 msg = "YouTube asks for a sign-in (bot check). Try again later or on another network."
-            elif any(k in msg.lower() for k in ("registered users", "log in", "login", "cookies", "private")):
+            elif any(k in msg.lower() for k in ("registered users", "log in", "login", "logged-in", "cookies", "private", "no video found")):
                 msg = ("This video needs your login. Use the browser extension's Download button "
                        "while you are logged in there (it sends your login to OpenDM).")
             elif "403" in msg or "format is not available" in msg:
@@ -668,7 +669,7 @@ def gui(start_hidden=False):
     from tkinter import ttk, filedialog
 
     root = tk.Tk()
-    root.title("OpenDM - Free Download Manager")
+    root.title(f"OpenDM {VERSION} - Free Download Manager")
     root.geometry("860x420")
     url = tk.StringVar()
     folder = tk.StringVar(value=os.path.join(os.path.expanduser("~"), "Downloads"))
