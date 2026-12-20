@@ -88,6 +88,54 @@ def find_deno():
     return shutil.which("deno")
 
 
+def clean_cookies(raw):
+    """Cookies sent by the browser extension -> safe list (no tabs/newlines)."""
+    out = []
+    if isinstance(raw, list):
+        for c in raw[:400]:
+            if isinstance(c, dict) and c.get("name") is not None and c.get("domain"):
+                f = lambda k: re.sub(r"[\t\r\n]", "", str(c.get(k) or ""))[:4000]
+                try:
+                    exp = int(c.get("expires") or 0)
+                except (TypeError, ValueError):
+                    exp = 0
+                out.append({"domain": f("domain"), "path": f("path") or "/", "name": f("name"),
+                            "value": f("value"), "secure": bool(c.get("secure")),
+                            "httpOnly": bool(c.get("httpOnly")), "expires": exp})
+    return out
+
+
+def cookies_to_header(url, cookies):
+    """Cookie header for one address (only cookies that belong to that site)."""
+    u = urllib.parse.urlparse(url)
+    host, path = u.hostname or "", u.path or "/"
+    parts = []
+    for c in cookies:
+        dom = c["domain"].lstrip(".")
+        if not dom or not (host == dom or host.endswith("." + dom)):
+            continue
+        if not path.startswith(c["path"] or "/"):
+            continue
+        if c["secure"] and u.scheme != "https":
+            continue
+        parts.append(f"{c['name']}={c['value']}")
+    return "; ".join(parts)
+
+
+def write_cookie_file(cookies):
+    """Temporary cookies.txt for yt-dlp (deleted right after the download)."""
+    import tempfile
+    fd, path = tempfile.mkstemp(prefix="opendm_", suffix=".txt")
+    with os.fdopen(fd, "w", encoding="utf-8") as f:
+        f.write("# Netscape HTTP Cookie File\n")
+        for c in cookies:
+            dom = ("#HttpOnly_" if c["httpOnly"] else "") + c["domain"]
+            f.write("\t".join([dom, "TRUE" if c["domain"].startswith(".") else "FALSE",
+                               c["path"] or "/", "TRUE" if c["secure"] else "FALSE",
+                               str(c["expires"]), c["name"], c["value"]]) + "\n")
+    return path
+
+
 def headers_for(url, extra=None):
     u = urllib.parse.urlparse(url)
     h = {"User-Agent": UA, "Referer": f"{u.scheme}://{u.netloc}/", "Accept": "*/*"}
@@ -133,8 +181,10 @@ def unique_path(folder, name):
 
 
 class Download:
-    def __init__(self, url, folder, connections=8, cookie=None, referer=None):
+    def __init__(self, url, folder, connections=8, cookie=None, referer=None, cookies=None):
         self.url = url.strip()
+        self.cookies = cookies or []     # login cookies from the browser (list)
+        self._cookiefile = None
         self.extra = {}          # browser cookie / referer for protected downloads
         if cookie:
             self.extra["Cookie"] = re.sub(r"[\r\n]", "", cookie)
@@ -198,6 +248,10 @@ class Download:
         if self.path:
             return
         os.makedirs(self.folder, exist_ok=True)
+        if self.cookies and "Cookie" not in self.extra:
+            hdr = cookies_to_header(self.url, self.cookies)
+            if hdr:
+                self.extra["Cookie"] = hdr
         final, size, ranges, name, ctype = probe(self.url, self.extra)
         if urllib.parse.urlparse(final).netloc != urllib.parse.urlparse(self.url).netloc:
             self.extra.pop("Cookie", None)   # other site now: do not share cookies
@@ -304,6 +358,18 @@ class Download:
             return {"title": None, "duration": None, "options": fallback}
 
     def _run_video(self):
+        cf = write_cookie_file(self.cookies) if self.cookies else None
+        self._cookiefile = cf
+        try:
+            self._run_video_inner()
+        finally:
+            if cf:                         # never leave login cookies lying around
+                try:
+                    os.remove(cf)
+                except OSError:
+                    pass
+
+    def _run_video_inner(self):
         """Web-page links (YouTube, Facebook, ...) are handled by yt-dlp."""
         try:
             import yt_dlp
@@ -337,6 +403,8 @@ class Download:
 
         os.makedirs(self.folder, exist_ok=True)
         base = {"logger": Quiet(), "noplaylist": True}
+        if self._cookiefile:
+            base["cookiefile"] = self._cookiefile
         deno = find_deno()
         if deno:
             base["js_runtimes"] = {"deno": {"path": deno}}
@@ -403,6 +471,9 @@ class Download:
                 msg = "Not a file link and not a supported video site."
             elif "not a bot" in msg or "Sign in" in msg:
                 msg = "YouTube asks for a sign-in (bot check). Try again later or on another network."
+            elif any(k in msg.lower() for k in ("registered users", "log in", "login", "cookies", "private")):
+                msg = ("This video needs your login. Use the browser extension's Download button "
+                       "while you are logged in there (it sends your login to OpenDM).")
             elif "403" in msg or "format is not available" in msg:
                 msg += "  -- YouTube changed something. Build a fresh OpenDM.exe to get the newest yt-dlp."
             self.error = msg[:300]
@@ -555,7 +626,8 @@ def start_server(on_url):
                 if not re.match(r"https?://\S+$", link):
                     raise ValueError
                 job = {"url": link, "cookie": str(data.get("cookie") or "")[:16000],
-                       "referer": str(data.get("referer") or "")[:2000]}
+                       "referer": str(data.get("referer") or "")[:2000],
+                       "cookies": clean_cookies(data.get("cookies"))}
             except Exception:
                 return self._send(400, b"bad request")
             on_url(job)
@@ -646,7 +718,8 @@ def gui(start_hidden=False):
         u = (url.get() if typed else (extra.get("url") if extra else u)).strip()
         if not u:
             return
-        d = Download(u, folder.get(), conns.get(), extra.get("cookie"), extra.get("referer"))
+        d = Download(u, folder.get(), conns.get(), extra.get("cookie"), extra.get("referer"),
+                     extra.get("cookies"))
         iid = tree.insert("", "end", text=u, values=("?", "0%", "", "Queued"))
         items[iid] = d
         last[iid] = (0, time.time())
